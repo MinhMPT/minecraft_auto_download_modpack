@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import time
 import tkinter as tk
 from dataclasses import dataclass
@@ -41,6 +42,12 @@ def ease_out_cubic(t: float) -> float:
     return 1.0 - u * u * u
 
 
+def ease_out_quart(t: float) -> float:
+    u = 1.0 - linear(t)
+    u2 = u * u
+    return 1.0 - u2 * u2
+
+
 def ease_in_out_cubic(t: float) -> float:
     x = linear(t)
     if x < 0.5:
@@ -56,7 +63,7 @@ def ease_out_quint(t: float) -> float:
 
 @dataclass
 class _Tween:
-    start: float
+    start: Optional[float]
     duration_s: float
     on_update: Callable[[float], None]
     easing: Callable[[float], float]
@@ -70,15 +77,33 @@ class _Loop:
 
 
 class AnimationEngine:
-    """Single-loop, cancellable animation scheduler for Tkinter widgets."""
+    """High-precision, deadline-paced, cancellable animation scheduler for Tkinter."""
 
-    def __init__(self, root: tk.Misc, enabled: bool = True, frame_ms: int = 16) -> None:
+    def __init__(self, root: tk.Misc, enabled: bool = True, frame_ms: int = 8) -> None:
         self.root = root
         self.enabled = enabled
-        self.frame_ms = max(8, frame_ms)
+        self.frame_ms = max(4, frame_ms)
         self._tweens: dict[str, _Tween] = {}
         self._loops: dict[str, _Loop] = {}
         self._after_id: Optional[str] = None
+        self._next_deadline: Optional[float] = None
+        self._hi_res_active = False
+
+    def _set_hi_res_timer(self, active: bool) -> None:
+        """Toggle 1ms multimedia timer resolution on Windows only while animating."""
+        if sys.platform != "win32" or self._hi_res_active == active:
+            return
+        try:
+            import ctypes
+
+            if active:
+                ctypes.windll.winmm.timeBeginPeriod(1)
+                self._hi_res_active = True
+            else:
+                ctypes.windll.winmm.timeEndPeriod(1)
+                self._hi_res_active = False
+        except Exception:
+            self._hi_res_active = False
 
     def animate(
         self,
@@ -102,8 +127,10 @@ class AnimationEngine:
                     pass
             return
 
+        # Anchor start time on the first rendered tick so synchronous layout
+        # before frame 1 never steals opening duration from the animation.
         self._tweens[key] = _Tween(
-            start=time.perf_counter(),
+            start=None,
             duration_s=duration_ms / 1000.0,
             on_update=on_update,
             easing=easing,
@@ -134,10 +161,20 @@ class AnimationEngine:
 
     def _ensure_running(self) -> None:
         if self._after_id is None:
+            self._set_hi_res_timer(True)
+            step_s = self.frame_ms / 1000.0
+            now = time.perf_counter()
+            if self._next_deadline is None or now >= self._next_deadline:
+                delay_ms = self.frame_ms
+                self._next_deadline = now + step_s
+            else:
+                delay_ms = max(1, int(round((self._next_deadline - now) * 1000.0)))
             try:
-                self._after_id = self.root.after(self.frame_ms, self._tick)
+                self._after_id = self.root.after(delay_ms, self._tick)
             except tk.TclError:
                 self._after_id = None
+                self._next_deadline = None
+                self._set_hi_res_timer(False)
 
     def _stop_timer(self) -> None:
         if self._after_id is not None:
@@ -146,14 +183,25 @@ class AnimationEngine:
             except tk.TclError:
                 pass
             self._after_id = None
+        self._next_deadline = None
+        self._set_hi_res_timer(False)
 
     def _tick(self) -> None:
         self._after_id = None
         now = time.perf_counter()
+        step_s = self.frame_ms / 1000.0
+        if self._next_deadline is None:
+            self._next_deadline = now + step_s
+        else:
+            self._next_deadline += step_s
+            if self._next_deadline <= now:
+                self._next_deadline = now + step_s
 
         # Process finite tweens
         finished: list[tuple[str, Optional[Callable[[], None]]]] = []
         for key, tween in list(self._tweens.items()):
+            if tween.start is None:
+                tween.start = now - step_s
             raw = (now - tween.start) / tween.duration_s
             if raw >= 1.0:
                 progress = 1.0
@@ -185,3 +233,6 @@ class AnimationEngine:
 
         if self._tweens or self._loops:
             self._ensure_running()
+        else:
+            self._next_deadline = None
+            self._set_hi_res_timer(False)

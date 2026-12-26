@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import math
+import time
 import tkinter as tk
 from tkinter import ttk
 from typing import Callable, Optional
 
-from .ui_animations import AnimationEngine, ease_in_out_cubic, ease_out_cubic, lerp_color
+from .ui_animations import AnimationEngine, ease_in_out_cubic, ease_out_cubic, ease_out_quart, lerp_color
 from .ui_logo import get_stone_logo_photo
 from .ui_theme import AccentPreset, FontPalette, ThemeMode, ThemeTokens, get_accent_swatch
 
@@ -14,6 +15,27 @@ def _set_canvas_bg_if_changed(canvas: tk.Canvas, color: str) -> None:
     """Only call Canvas.configure(bg=...) when changed to avoid Tk default-size resets."""
     if canvas.cget("bg") != color:
         tk.Canvas.configure(canvas, bg=color)
+
+
+def _rounded_rect_points(x1: float, y1: float, x2: float, y2: float, r: float, segs: int = 4) -> list[float]:
+    """Compute crisp quarter-circle arc points for a fast non-Bezier rounded rectangle."""
+    max_r = max(0.0, min((x2 - x1) / 2.0, (y2 - y1) / 2.0))
+    rad = min(max(0.0, r), max_r)
+    pts: list[float] = []
+    # Clockwise from top-right corner
+    corners = (
+        (x2 - rad, y1 + rad, -math.pi * 0.5, 0.0),
+        (x2 - rad, y2 - rad, 0.0, math.pi * 0.5),
+        (x1 + rad, y2 - rad, math.pi * 0.5, math.pi),
+        (x1 + rad, y1 + rad, math.pi, math.pi * 1.5),
+    )
+    step = (math.pi * 0.5) / segs
+    for cx, cy, a0, _a1 in corners:
+        for i in range(segs + 1):
+            a = a0 + step * i
+            pts.append(cx + rad * math.cos(a))
+            pts.append(cy + rad * math.sin(a))
+    return pts
 
 
 def draw_rounded_rect(
@@ -25,34 +47,12 @@ def draw_rounded_rect(
     r: float,
     **kwargs,
 ) -> int:
-    """Draw a smooth rounded rectangle on a Canvas using doubled straight-edge anchors."""
+    """Draw a fast, crisp rounded rectangle on a Canvas without expensive Bezier splines."""
     max_r = max(0.0, min((x2 - x1) / 2.0, (y2 - y1) / 2.0))
     rad = min(max(0.0, r), max_r)
     if rad <= 0.5:
         return canvas.create_rectangle(x1, y1, x2, y2, **kwargs)
-    pts = [
-        x1 + rad, y1,
-        x1 + rad, y1,
-        x2 - rad, y1,
-        x2 - rad, y1,
-        x2, y1,
-        x2, y1 + rad,
-        x2, y1 + rad,
-        x2, y2 - rad,
-        x2, y2 - rad,
-        x2, y2,
-        x2 - rad, y2,
-        x2 - rad, y2,
-        x1 + rad, y2,
-        x1 + rad, y2,
-        x1, y2,
-        x1, y2 - rad,
-        x1, y2 - rad,
-        x1, y1 + rad,
-        x1, y1 + rad,
-        x1, y1,
-    ]
-    return canvas.create_polygon(pts, smooth=True, splinesteps=24, **kwargs)
+    return canvas.create_polygon(_rounded_rect_points(x1, y1, x2, y2, rad), smooth=False, **kwargs)
 
 
 class FluentIcons:
@@ -172,6 +172,11 @@ class FluentButton(tk.Canvas):
         self._cur_border = border
         self._cur_fg = fg
         self._cur_bottom = bottom
+        self._bg_item: Optional[int] = None
+        self._bottom_item: Optional[int] = None
+        self._icon_item: Optional[int] = None
+        self._text_item: Optional[int] = None
+        self._last_size: tuple[int, int] = (0, 0)
 
         self._anim_key = f"btn_{id(self)}"
         calc_w = self._compute_width()
@@ -186,7 +191,7 @@ class FluentButton(tk.Canvas):
             takefocus=1 if not self._disabled else 0,
             cursor="arrow" if self._disabled else "hand2",
         )
-        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<Configure>", self._on_configure)
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonPress-1>", self._on_press)
@@ -195,6 +200,13 @@ class FluentButton(tk.Canvas):
         self.bind("<FocusOut>", self._on_focus_out)
         self.bind("<Return>", self._on_key_activate)
         self.bind("<space>", self._on_key_activate)
+
+    def _on_configure(self, e) -> None:
+        sz = (e.width, e.height)
+        if sz == self._last_size or e.width <= 2 or e.height <= 2:
+            return
+        self._last_size = sz
+        self._redraw()
 
     def _parent_bg(self, parent: tk.Misc) -> str:
         try:
@@ -265,9 +277,30 @@ class FluentButton(tk.Canvas):
             self._cur_border = lerp_color(start_b, tgt_b, p)
             self._cur_fg = lerp_color(start_fg, tgt_fg, p)
             self._cur_bottom = lerp_color(start_bot, tgt_bot, p)
-            self._redraw()
+            self._update_colors()
 
-        self._anim.animate(self._anim_key, duration_ms, _step, easing=ease_out_cubic)
+        self._anim.animate(self._anim_key, duration_ms, _step, easing=ease_out_quart)
+
+    def _update_colors(self) -> None:
+        if self._bg_item is None:
+            self._redraw()
+            return
+        outline_col = self._cur_border if self._variant != "subtle" or self._hovered or self._pressed else self._cur_bg
+        try:
+            self.itemconfigure(self._bg_item, fill=self._cur_bg, outline=outline_col)
+            if self._bottom_item is not None:
+                show_bottom = self._variant in ("standard", "danger") and not self._disabled and not self._pressed
+                self.itemconfigure(
+                    self._bottom_item,
+                    fill=self._cur_bottom,
+                    state="normal" if show_bottom else "hidden",
+                )
+            if self._icon_item is not None:
+                self.itemconfigure(self._icon_item, fill=self._cur_fg)
+            if self._text_item is not None:
+                self.itemconfigure(self._text_item, fill=self._cur_fg)
+        except tk.TclError:
+            self._redraw()
 
     def _redraw(self) -> None:
         w = self.winfo_width()
@@ -275,6 +308,10 @@ class FluentButton(tk.Canvas):
         if w <= 2 or h <= 2:
             return
         self.delete("all")
+        self._bg_item = None
+        self._bottom_item = None
+        self._icon_item = None
+        self._text_item = None
         bg_outer = self._parent_bg(self.master)
         _set_canvas_bg_if_changed(self, bg_outer)
 
@@ -285,10 +322,19 @@ class FluentButton(tk.Canvas):
             draw_rounded_rect(self, 0, 0, w - 1, h - 1, r=6, fill="", outline=self._tokens.accent, width=2)
 
         outline_col = self._cur_border if self._variant != "subtle" or self._hovered or self._pressed else self._cur_bg
-        draw_rounded_rect(self, x1, y1, x2, y2, r=5, fill=self._cur_bg, outline=outline_col, width=1)
+        self._bg_item = draw_rounded_rect(self, x1, y1, x2, y2, r=5, fill=self._cur_bg, outline=outline_col, width=1)
 
-        if self._variant in ("standard", "danger") and not self._disabled and not self._pressed:
-            self.create_line(x1 + 4, y2, x2 - 4, y2, fill=self._cur_bottom, width=1)
+        if self._variant in ("standard", "danger"):
+            show_bottom = not self._disabled and not self._pressed
+            self._bottom_item = self.create_line(
+                x1 + 4,
+                y2,
+                x2 - 4,
+                y2,
+                fill=self._cur_bottom,
+                width=1,
+                state="normal" if show_bottom else "hidden",
+            )
 
         # Render icon + text centered
         cx = w / 2.0
@@ -308,27 +354,29 @@ class FluentButton(tk.Canvas):
             start_x = cx - total_w / 2.0
             self.coords(i_id, start_x, cy)
             self.coords(t_id, start_x + iw + gap, cy)
+            self._icon_item = i_id
+            self._text_item = t_id
         elif self._icon:
             glyph = FluentIcons.get(self._icon, self._fonts)
-            self.create_text(cx, cy, text=glyph, font=FluentIcons.font(self._fonts, 11), fill=self._cur_fg)
+            self._icon_item = self.create_text(cx, cy, text=glyph, font=FluentIcons.font(self._fonts, 11), fill=self._cur_fg)
         else:
             text_font = self._fonts.spec("semibold" if self._variant == "accent" else "text", 9)
-            self.create_text(cx, cy, text=self._text, font=text_font, fill=self._cur_fg)
+            self._text_item = self.create_text(cx, cy, text=self._text, font=text_font, fill=self._cur_fg)
 
     def _on_enter(self, _e) -> None:
         if not self._disabled:
             self._hovered = True
-            self._transition_to_target(100)
+            self._transition_to_target(120)
 
     def _on_leave(self, _e) -> None:
         self._hovered = False
         self._pressed = False
-        self._transition_to_target(120)
+        self._transition_to_target(140)
 
     def _on_press(self, _e) -> None:
         if not self._disabled:
             self._pressed = True
-            self._transition_to_target(60)
+            self._transition_to_target(70)
 
     def _on_release(self, e) -> None:
         if self._disabled:
@@ -337,7 +385,7 @@ class FluentButton(tk.Canvas):
         self._pressed = False
         inside = 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height()
         self._hovered = inside
-        self._transition_to_target(100)
+        self._transition_to_target(120)
         if was_pressed and inside and self._command:
             self._command()
 
@@ -424,6 +472,11 @@ class FluentToggleSwitch(tk.Canvas):
         val = bool(self._var.get())
         self._progress = 1.0 if val else 0.0
         self._stretch = 0.0
+        self._track_item: Optional[int] = None
+        self._thumb_item: Optional[int] = None
+        self._label_item: Optional[int] = None
+        self._focus_item: Optional[int] = None
+        self._last_size: tuple[int, int] = (0, 0)
 
         width = 82 if show_label else 48
         height = 28
@@ -441,7 +494,7 @@ class FluentToggleSwitch(tk.Canvas):
 
         self._var_trace = self._var.trace_add("write", lambda *_: self._sync_from_var())
         self.bind("<Destroy>", self._on_destroy)
-        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<Configure>", self._on_configure)
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonPress-1>", self._on_press)
@@ -450,6 +503,13 @@ class FluentToggleSwitch(tk.Canvas):
         self.bind("<FocusOut>", lambda _e: self._set_focus(False))
         self.bind("<space>", self._on_key_toggle)
         self.bind("<Return>", self._on_key_toggle)
+
+    def _on_configure(self, e) -> None:
+        sz = (e.width, e.height)
+        if sz == self._last_size or e.width <= 2 or e.height <= 2:
+            return
+        self._last_size = sz
+        self._redraw()
 
     def _parent_bg(self, parent: tk.Misc) -> str:
         try:
@@ -474,9 +534,9 @@ class FluentToggleSwitch(tk.Canvas):
 
         def _step(p: float) -> None:
             self._progress = start + (target - start) * p
-            self._redraw()
+            self._update_visuals()
 
-        self._anim.animate(self._anim_key, 150, _step, easing=ease_out_cubic)
+        self._anim.animate(self._anim_key, 170, _step, easing=ease_out_quart)
 
     def _toggle(self) -> None:
         new_val = not bool(self._var.get())
@@ -486,7 +546,7 @@ class FluentToggleSwitch(tk.Canvas):
 
     def _on_enter(self, _e) -> None:
         self._hovered = True
-        self._redraw()
+        self._update_visuals()
 
     def _on_leave(self, _e) -> None:
         self._hovered = False
@@ -512,9 +572,61 @@ class FluentToggleSwitch(tk.Canvas):
 
         def _step(p: float) -> None:
             self._stretch = start + (target - start) * p
-            self._redraw()
+            self._update_visuals()
 
-        self._anim.animate(f"{self._anim_key}_st", 80, _step, easing=ease_out_cubic)
+        self._anim.animate(f"{self._anim_key}_st", 90, _step, easing=ease_out_quart)
+
+    def _geometry(self, w: int, h: int) -> tuple[float, float, float, float, float, float, float]:
+        track_w, track_h = 42.0, 22.0
+        tx1 = (w - track_w - 2.0) if self._show_label else (w - track_w) / 2.0
+        ty1 = (h - track_h) / 2.0
+        tx2 = tx1 + track_w
+        ty2 = ty1 + track_h
+        base_d = 12.0 + (2.0 if self._hovered and not self._pressed else 0.0)
+        thumb_w = base_d + 3.0 * self._stretch
+        thumb_h = base_d
+        margin = (track_h - thumb_h) / 2.0
+        min_x = tx1 + margin
+        max_x = tx2 - margin - thumb_w
+        bx1 = min_x + (max_x - min_x) * self._progress
+        by1 = ty1 + margin
+        return tx1, ty1, tx2, ty2, bx1, by1, thumb_w
+
+    def _update_visuals(self) -> None:
+        if self._track_item is None or self._thumb_item is None:
+            self._redraw()
+            return
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w <= 2 or h <= 2:
+            return
+        t = self._tokens
+        tx1, ty1, tx2, ty2, bx1, by1, thumb_w = self._geometry(w, h)
+        thumb_h = (ty2 - ty1) - 2.0 * (by1 - ty1)
+        off_bg = t.bg_control_hover if self._hovered else t.toggle_off_bg
+        on_bg = t.accent_hover if self._hovered else t.accent
+        track_fill = lerp_color(off_bg, on_bg, self._progress)
+        track_border = lerp_color(t.toggle_off_border, on_bg, self._progress)
+        thumb_color = lerp_color(t.toggle_off_thumb, t.text_on_accent, self._progress)
+        try:
+            if self._focus_item is not None:
+                self.itemconfigure(
+                    self._focus_item,
+                    outline=t.accent,
+                    state="normal" if self._focused else "hidden",
+                )
+            self.itemconfigure(self._track_item, fill=track_fill, outline=track_border)
+            self.coords(self._thumb_item, *_rounded_rect_points(bx1, by1, bx1 + thumb_w, by1 + thumb_h, thumb_h / 2.0))
+            self.itemconfigure(self._thumb_item, fill=thumb_color)
+            if self._label_item is not None:
+                lbl = "Bật" if self._progress >= 0.5 else "Tắt"
+                self.itemconfigure(
+                    self._label_item,
+                    text=lbl,
+                    fill=t.text_primary if self._progress >= 0.5 else t.text_secondary,
+                )
+        except tk.TclError:
+            self._redraw()
 
     def _redraw(self) -> None:
         w = self.winfo_width()
@@ -525,37 +637,40 @@ class FluentToggleSwitch(tk.Canvas):
         _set_canvas_bg_if_changed(self, self._parent_bg(self.master))
 
         t = self._tokens
-        track_w, track_h = 42, 22
-        tx1 = (w - track_w - 2) if self._show_label else (w - track_w) / 2.0
-        ty1 = (h - track_h) / 2.0
-        tx2 = tx1 + track_w
-        ty2 = ty1 + track_h
+        tx1, ty1, tx2, ty2, bx1, by1, thumb_w = self._geometry(w, h)
+        thumb_h = (ty2 - ty1) - 2.0 * (by1 - ty1)
 
-        if self._focused:
-            draw_rounded_rect(self, tx1 - 2, ty1 - 2, tx2 + 2, ty2 + 2, r=13, fill="", outline=t.accent, width=2)
+        self._focus_item = draw_rounded_rect(
+            self,
+            tx1 - 2,
+            ty1 - 2,
+            tx2 + 2,
+            ty2 + 2,
+            r=13,
+            fill="",
+            outline=t.accent,
+            width=2,
+            state="normal" if self._focused else "hidden",
+        )
 
         off_bg = t.bg_control_hover if self._hovered else t.toggle_off_bg
         on_bg = t.accent_hover if self._hovered else t.accent
         track_fill = lerp_color(off_bg, on_bg, self._progress)
         track_border = lerp_color(t.toggle_off_border, on_bg, self._progress)
 
-        draw_rounded_rect(self, tx1, ty1, tx2, ty2, r=track_h / 2.0, fill=track_fill, outline=track_border, width=1)
+        self._track_item = draw_rounded_rect(
+            self, tx1, ty1, tx2, ty2, r=(ty2 - ty1) / 2.0, fill=track_fill, outline=track_border, width=1
+        )
 
-        # Thumb geometry with press stretch
-        base_d = 12.0 + (2.0 if self._hovered and not self._pressed else 0.0)
-        thumb_w = base_d + 3.0 * self._stretch
-        thumb_h = base_d
-        margin = (track_h - thumb_h) / 2.0
-        min_x = tx1 + margin
-        max_x = tx2 - margin - thumb_w
-        bx1 = min_x + (max_x - min_x) * self._progress
-        by1 = ty1 + margin
         thumb_color = lerp_color(t.toggle_off_thumb, t.text_on_accent, self._progress)
-        draw_rounded_rect(self, bx1, by1, bx1 + thumb_w, by1 + thumb_h, r=thumb_h / 2.0, fill=thumb_color, outline="")
+        self._thumb_item = draw_rounded_rect(
+            self, bx1, by1, bx1 + thumb_w, by1 + thumb_h, r=thumb_h / 2.0, fill=thumb_color, outline=""
+        )
 
+        self._label_item = None
         if self._show_label:
             lbl = "Bật" if self._progress >= 0.5 else "Tắt"
-            self.create_text(
+            self._label_item = self.create_text(
                 tx1 - 10,
                 h / 2.0,
                 text=lbl,
@@ -593,6 +708,12 @@ class FluentEntry(tk.Canvas):
         self._is_password = password
         self._show_secret = False
         self._focused = False
+        self._bg_item: Optional[int] = None
+        self._line_item: Optional[int] = None
+        self._icon_item: Optional[int] = None
+        self._eye_item: Optional[int] = None
+        self._placeholder_item: Optional[int] = None
+        self._last_size: tuple[int, int] = (0, 0)
 
         super().__init__(
             parent,
@@ -623,10 +744,42 @@ class FluentEntry(tk.Canvas):
         self.entry.bind("<FocusOut>", self._on_focus_out)
         self._var_trace = self._var.trace_add("write", lambda *_: self._update_placeholder())
         self.bind("<Destroy>", self._on_destroy)
-        self.bind("<Configure>", lambda _e: self._layout_and_draw())
+        self.bind("<Configure>", self._on_configure)
         self.bind("<Button-1>", self._on_canvas_click)
 
         self._update_placeholder()
+
+    def _on_configure(self, e) -> None:
+        sz = (e.width, e.height)
+        if sz == self._last_size or e.width <= 6 or e.height <= 6:
+            return
+        self._last_size = sz
+        if self._bg_item is not None and self._line_item is not None:
+            self._resize_items(e.width, e.height)
+        else:
+            self._layout_and_draw()
+
+    def _resize_items(self, w: int, h: int) -> None:
+        """Fast in-place resize of retained FluentEntry items without recreating chrome."""
+        try:
+            self.coords(self._bg_item, *_rounded_rect_points(1, 1, w - 2, h - 2, 5))
+            if self._focused:
+                self.coords(self._line_item, 4, h - 2, w - 5, h - 2)
+            else:
+                self.coords(self._line_item, 5, h - 2, w - 6, h - 2)
+            left_pad = 34 if self._icon else 12
+            if self._icon_item is not None:
+                self.coords(self._icon_item, 14, h / 2.0)
+            right_pad = 34 if self._is_password else 12
+            if self._eye_item is not None:
+                self.coords(self._eye_item, w - 18, h / 2.0)
+            entry_w = max(20, w - left_pad - right_pad)
+            self.coords(self._entry_win, left_pad, h / 2.0)
+            self.itemconfigure(self._entry_win, width=entry_w)
+            if self._placeholder_item is not None:
+                self.coords(self._placeholder_item, 32 if self._icon else 12, h / 2.0)
+        except tk.TclError:
+            self._layout_and_draw()
 
     def _parent_bg(self, parent: tk.Misc) -> str:
         try:
@@ -661,11 +814,12 @@ class FluentEntry(tk.Canvas):
     def _update_placeholder(self) -> None:
         try:
             self.delete("placeholder")
+            self._placeholder_item = None
             if self._placeholder and not self._var.get() and not self._focused:
                 h = self.winfo_height()
                 if h > 2:
                     left_pad = 32 if self._icon else 12
-                    self.create_text(
+                    self._placeholder_item = self.create_text(
                         left_pad,
                         h / 2.0,
                         text=self._placeholder,
@@ -682,23 +836,32 @@ class FluentEntry(tk.Canvas):
         h = self.winfo_height()
         if w <= 6 or h <= 6:
             return
+        self._last_size = (w, h)
         self.delete("chrome")
+        self._bg_item = None
+        self._line_item = None
+        self._icon_item = None
+        self._eye_item = None
         t = self._tokens
         _set_canvas_bg_if_changed(self, self._parent_bg(self.master))
 
         fill = t.bg_input_focus if self._focused else t.bg_input
-        draw_rounded_rect(self, 1, 1, w - 2, h - 2, r=5, fill=fill, outline=t.border_control, width=1, tags="chrome")
+        self._bg_item = draw_rounded_rect(
+            self, 1, 1, w - 2, h - 2, r=5, fill=fill, outline=t.border_control, width=1, tags="chrome"
+        )
         self.tag_lower("chrome")
 
         # Bottom emphasis line (2px accent when focused, 1px subtle otherwise)
         if self._focused:
-            self.create_line(4, h - 2, w - 5, h - 2, fill=t.accent, width=2, tags="chrome")
+            self._line_item = self.create_line(4, h - 2, w - 5, h - 2, fill=t.accent, width=2, tags="chrome")
         else:
-            self.create_line(5, h - 2, w - 6, h - 2, fill=t.border_control_bottom, width=1, tags="chrome")
+            self._line_item = self.create_line(
+                5, h - 2, w - 6, h - 2, fill=t.border_control_bottom, width=1, tags="chrome"
+            )
 
         left_pad = 12
         if self._icon:
-            self.create_text(
+            self._icon_item = self.create_text(
                 14,
                 h / 2.0,
                 text=FluentIcons.get(self._icon, self._fonts),
@@ -712,7 +875,7 @@ class FluentEntry(tk.Canvas):
         right_pad = 12
         if self._is_password:
             glyph_key = "eye_off" if self._show_secret else "eye"
-            self.create_text(
+            self._eye_item = self.create_text(
                 w - 18,
                 h / 2.0,
                 text=FluentIcons.get(glyph_key, self._fonts),
@@ -830,6 +993,7 @@ class FluentCard(tk.Canvas):
         self._cur_fill = self._target_fill(False)
         self._hovered = False
         self._bg_item: Optional[int] = None
+        self._last_size: tuple[int, int] = (0, 0)
         self._anim_key = f"card_{id(self)}"
 
         super().__init__(
@@ -844,7 +1008,7 @@ class FluentCard(tk.Canvas):
         self.body = tk.Frame(self, bg=self._cur_fill)
         self.body.pack(fill=tk.BOTH, expand=True, padx=pad_x, pady=pad_y)
 
-        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<Configure>", self._on_configure)
         if interactive:
             for target in (self, self.body):
                 target.bind("<Enter>", self._on_enter)
@@ -862,11 +1026,25 @@ class FluentCard(tk.Canvas):
             return self._tokens.bg_card_hover if hovered else self._tokens.bg_card_secondary
         return self._tokens.bg_card_hover if hovered else self._tokens.bg_card
 
+    def _on_configure(self, e) -> None:
+        sz = (e.width, e.height)
+        if sz == self._last_size or e.width <= 2 or e.height <= 2:
+            return
+        self._last_size = sz
+        if self._bg_item is not None:
+            try:
+                self.coords(self._bg_item, *_rounded_rect_points(1, 1, e.width - 2, e.height - 2, self._radius))
+                return
+            except tk.TclError:
+                pass
+        self._redraw()
+
     def _redraw(self) -> None:
         w = self.winfo_width()
         h = self.winfo_height()
         if w <= 2 or h <= 2:
             return
+        self._last_size = (w, h)
         self.delete("card_bg")
         self._bg_item = draw_rounded_rect(
             self,
@@ -1148,6 +1326,7 @@ class FluentBadge(tk.Canvas):
         self._fonts = fonts
         self._variant = variant
         self._badge_h = height
+        self._last_size: tuple[int, int] = (0, 0)
 
         super().__init__(
             parent,
@@ -1157,7 +1336,14 @@ class FluentBadge(tk.Canvas):
             highlightthickness=0,
             bd=0,
         )
-        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<Configure>", self._on_configure)
+
+    def _on_configure(self, e) -> None:
+        sz = (e.width, e.height)
+        if sz == self._last_size or e.width <= 2 or e.height <= 2:
+            return
+        self._last_size = sz
+        self._redraw()
 
     def _parent_bg(self, parent: tk.Misc) -> str:
         try:
@@ -1220,6 +1406,10 @@ class FluentProgressBar(tk.Canvas):
         self._active = False
         self._shimmer_pos = -0.2
         self._anim_key = f"pbar_{id(self)}"
+        self._track_item: Optional[int] = None
+        self._fill_item: Optional[int] = None
+        self._shimmer_item: Optional[int] = None
+        self._last_size: tuple[int, int] = (0, 0)
 
         super().__init__(
             parent,
@@ -1228,7 +1418,21 @@ class FluentProgressBar(tk.Canvas):
             highlightthickness=0,
             bd=0,
         )
-        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<Configure>", self._on_configure)
+
+    def _on_configure(self, e) -> None:
+        sz = (e.width, e.height)
+        if sz == self._last_size or e.width <= 2 or e.height <= 2:
+            return
+        self._last_size = sz
+        if self._track_item is not None:
+            try:
+                self.coords(self._track_item, *_rounded_rect_points(0, 0, e.width - 1, e.height - 1, e.height / 2.0))
+                self._update_bars()
+                return
+            except tk.TclError:
+                pass
+        self._redraw()
 
     def _parent_bg(self, parent: tk.Misc) -> str:
         try:
@@ -1242,9 +1446,9 @@ class FluentProgressBar(tk.Canvas):
 
         def _step(p: float) -> None:
             self._value = start + (target - start) * p
-            self._redraw()
+            self._update_bars()
 
-        self._anim.animate(self._anim_key, 160, _step, easing=ease_out_cubic)
+        self._anim.animate(self._anim_key, 220, _step, easing=ease_out_quart)
 
     def set_active(self, active: bool) -> None:
         self._active = active
@@ -1252,11 +1456,51 @@ class FluentProgressBar(tk.Canvas):
         if active and self._anim.enabled:
             def _tick(elapsed: float) -> None:
                 self._shimmer_pos = (elapsed * 0.85) % 1.4 - 0.2
-                self._redraw()
+                self._update_bars()
 
             self._anim.start_loop(loop_key, _tick)
         else:
             self._anim.stop_loop(loop_key)
+            self._update_bars()
+
+    def _update_bars(self) -> None:
+        if self._track_item is None or self._fill_item is None or self._shimmer_item is None:
+            self._redraw()
+            return
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w <= 2 or h <= 2:
+            return
+        r = h / 2.0
+        fill_w = max(0.0, (w - 1) * self._value)
+        try:
+            self.itemconfigure(self._track_item, fill=self._tokens.border_control)
+            if fill_w >= 2.0:
+                self.coords(self._fill_item, *_rounded_rect_points(0, 0, fill_w, h - 1, r))
+                self.itemconfigure(self._fill_item, fill=self._tokens.accent, state="normal")
+                if self._active and self._anim.enabled:
+                    sx1 = self._shimmer_pos * fill_w
+                    sx2 = min(fill_w, sx1 + max(24.0, fill_w * 0.28))
+                    sx1 = max(0.0, sx1)
+                    if sx2 - sx1 > 4:
+                        shimmer_col = lerp_color(self._tokens.accent, "#FFFFFF", 0.45)
+                        self.coords(self._shimmer_item, *_rounded_rect_points(sx1, 0, sx2, h - 1, r))
+                        self.itemconfigure(self._shimmer_item, fill=shimmer_col, state="normal")
+                    else:
+                        self.itemconfigure(self._shimmer_item, state="hidden")
+                else:
+                    self.itemconfigure(self._shimmer_item, state="hidden")
+            elif self._active:
+                ind_w = max(36.0, w * 0.25)
+                pos = max(0.0, min(1.0, self._shimmer_pos))
+                sx1 = pos * (w - ind_w)
+                self.coords(self._fill_item, *_rounded_rect_points(sx1, 0, sx1 + ind_w, h - 1, r))
+                self.itemconfigure(self._fill_item, fill=self._tokens.accent, state="normal")
+                self.itemconfigure(self._shimmer_item, state="hidden")
+            else:
+                self.itemconfigure(self._fill_item, state="hidden")
+                self.itemconfigure(self._shimmer_item, state="hidden")
+        except tk.TclError:
             self._redraw()
 
     def _redraw(self) -> None:
@@ -1267,24 +1511,11 @@ class FluentProgressBar(tk.Canvas):
         self.delete("all")
         _set_canvas_bg_if_changed(self, self._parent_bg(self.master))
 
-        track_color = self._tokens.border_control
-        draw_rounded_rect(self, 0, 0, w - 1, h - 1, r=h / 2.0, fill=track_color, outline="")
-
-        fill_w = max(0.0, (w - 1) * self._value)
-        if fill_w >= 2.0:
-            draw_rounded_rect(self, 0, 0, fill_w, h - 1, r=h / 2.0, fill=self._tokens.accent, outline="")
-            if self._active and self._anim.enabled:
-                sx1 = self._shimmer_pos * fill_w
-                sx2 = min(fill_w, sx1 + max(24.0, fill_w * 0.28))
-                sx1 = max(0.0, sx1)
-                if sx2 - sx1 > 4:
-                    shimmer_col = lerp_color(self._tokens.accent, "#FFFFFF", 0.45)
-                    draw_rounded_rect(self, sx1, 0, sx2, h - 1, r=h / 2.0, fill=shimmer_col, outline="")
-        elif self._active:
-            ind_w = max(36.0, w * 0.25)
-            pos = max(0.0, min(1.0, self._shimmer_pos))
-            sx1 = pos * (w - ind_w)
-            draw_rounded_rect(self, sx1, 0, sx1 + ind_w, h - 1, r=h / 2.0, fill=self._tokens.accent, outline="")
+        r = h / 2.0
+        self._track_item = draw_rounded_rect(self, 0, 0, w - 1, h - 1, r=r, fill=self._tokens.border_control, outline="")
+        self._fill_item = draw_rounded_rect(self, 0, 0, max(2.0, r * 2), h - 1, r=r, fill=self._tokens.accent, outline="", state="hidden")
+        self._shimmer_item = draw_rounded_rect(self, 0, 0, max(2.0, r * 2), h - 1, r=r, fill=self._tokens.accent, outline="", state="hidden")
+        self._update_bars()
 
     def apply_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
@@ -1308,6 +1539,7 @@ class FluentProgressRing(tk.Canvas):
         self._angle = 90.0
         self._extent = 95.0
         self._loop_key = f"ring_{id(self)}"
+        self._arc_item: Optional[int] = None
 
         super().__init__(
             parent,
@@ -1330,32 +1562,55 @@ class FluentProgressRing(tk.Canvas):
             def _tick(elapsed: float) -> None:
                 self._angle = (90.0 - elapsed * 290.0) % 360.0
                 self._extent = 75.0 + 48.0 * (0.5 + 0.5 * math.sin(elapsed * 3.8))
-                self._redraw()
+                self._update_arc()
 
             self._anim.start_loop(self._loop_key, _tick)
-            self._redraw()
+            self._update_arc()
         else:
             self._anim.stop_loop(self._loop_key)
-            self.delete("all")
+            if self._arc_item is not None:
+                try:
+                    self.itemconfigure(self._arc_item, state="hidden")
+                except tk.TclError:
+                    pass
+
+    def _update_arc(self) -> None:
+        if self._arc_item is None:
+            self._redraw()
+            return
+        try:
+            if not self._running:
+                self.itemconfigure(self._arc_item, state="hidden")
+                return
+            self.itemconfigure(
+                self._arc_item,
+                start=self._angle,
+                extent=self._extent,
+                outline=self._tokens.accent,
+                state="normal",
+            )
+        except tk.TclError:
+            self._redraw()
 
     def _redraw(self) -> None:
-        self.delete("all")
         _set_canvas_bg_if_changed(self, self._parent_bg(self.master))
-        if not self._running:
-            return
-        pad = 2
-        s = self._size
-        self.create_arc(
-            pad,
-            pad,
-            s - pad,
-            s - pad,
-            start=self._angle,
-            extent=self._extent,
-            style=tk.ARC,
-            outline=self._tokens.accent,
-            width=2.5,
-        )
+        if self._arc_item is None:
+            pad = 2
+            s = self._size
+            self._arc_item = self.create_arc(
+                pad,
+                pad,
+                s - pad,
+                s - pad,
+                start=self._angle,
+                extent=self._extent,
+                style=tk.ARC,
+                outline=self._tokens.accent,
+                width=2.5,
+                state="normal" if self._running else "hidden",
+            )
+        else:
+            self._update_arc()
 
     def apply_theme(self, tokens: ThemeTokens) -> None:
         self._tokens = tokens
@@ -1379,6 +1634,7 @@ class FluentToast(tk.Canvas):
         self._level = "info"
         self._visible = False
         self._y = -58.0
+        self._last_int_y = -58
         self._dismiss_id: Optional[str] = None
         self._hovered = False
         self._anim_key = f"toast_{id(self)}"
@@ -1429,16 +1685,20 @@ class FluentToast(tk.Canvas):
         self._redraw()
 
         self._visible = True
-        self.place(relx=1.0, x=-20, y=int(self._y), anchor="ne")
+        self._last_int_y = int(round(self._y))
+        self.place(relx=1.0, x=-20, y=self._last_int_y, anchor="ne")
         tk.Widget.lift(self)
 
         start_y = self._y
 
         def _step(p: float) -> None:
             self._y = start_y + (14.0 - start_y) * p
-            self.place(relx=1.0, x=-20, y=int(self._y), anchor="ne")
+            iy = int(round(self._y))
+            if iy != self._last_int_y:
+                self._last_int_y = iy
+                self.place_configure(y=iy)
 
-        self._anim.animate(self._anim_key, 190, _step, easing=ease_out_cubic)
+        self._anim.animate(self._anim_key, 220, _step, easing=ease_out_quart)
         self._schedule_dismiss(duration_ms)
 
     def _schedule_dismiss(self, duration_ms: int) -> None:
@@ -1458,7 +1718,10 @@ class FluentToast(tk.Canvas):
 
         def _step(p: float) -> None:
             self._y = start_y + (-58.0 - start_y) * p
-            self.place(relx=1.0, x=-20, y=int(self._y), anchor="ne")
+            iy = int(round(self._y))
+            if iy != self._last_int_y:
+                self._last_int_y = iy
+                self.place_configure(y=iy)
 
         def _done() -> None:
             self._visible = False
@@ -1467,7 +1730,7 @@ class FluentToast(tk.Canvas):
             except tk.TclError:
                 pass
 
-        self._anim.animate(self._anim_key, 160, _step, easing=ease_out_cubic, on_complete=_done)
+        self._anim.animate(self._anim_key, 170, _step, easing=ease_out_cubic, on_complete=_done)
 
     def _on_enter(self, _e) -> None:
         self._hovered = True
@@ -1538,6 +1801,7 @@ class ThemePreviewCard(tk.Canvas):
         self._selected = selected
         self._on_select = on_select
         self._hovered = False
+        self._last_size: tuple[int, int] = (0, 0)
 
         super().__init__(
             parent,
@@ -1549,12 +1813,19 @@ class ThemePreviewCard(tk.Canvas):
             cursor="hand2",
             takefocus=1,
         )
-        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<Configure>", self._on_configure)
         self.bind("<Enter>", lambda _e: self._set_hover(True))
         self.bind("<Leave>", lambda _e: self._set_hover(False))
         self.bind("<ButtonRelease-1>", lambda _e: self._on_select(self._mode))
         self.bind("<Return>", lambda _e: self._on_select(self._mode))
         self.bind("<space>", lambda _e: self._on_select(self._mode))
+
+    def _on_configure(self, e) -> None:
+        sz = (e.width, e.height)
+        if sz == self._last_size or e.width <= 2 or e.height <= 2:
+            return
+        self._last_size = sz
+        self._redraw()
 
     def _set_hover(self, hovered: bool) -> None:
         self._hovered = hovered
@@ -1657,6 +1928,7 @@ class AccentSwatchButton(tk.Canvas):
         self._selected = selected
         self._on_select = on_select
         self._hovered = False
+        self._last_size: tuple[int, int] = (0, 0)
 
         super().__init__(
             parent,
@@ -1668,10 +1940,17 @@ class AccentSwatchButton(tk.Canvas):
             cursor="hand2",
             takefocus=1,
         )
-        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<Configure>", self._on_configure)
         self.bind("<Enter>", lambda _e: self._set_hover(True))
         self.bind("<Leave>", lambda _e: self._set_hover(False))
         self.bind("<ButtonRelease-1>", lambda _e: self._on_select(self._preset))
+
+    def _on_configure(self, e) -> None:
+        sz = (e.width, e.height)
+        if sz == self._last_size or e.width <= 2 or e.height <= 2:
+            return
+        self._last_size = sz
+        self._redraw()
 
     def _set_hover(self, hovered: bool) -> None:
         self._hovered = hovered
@@ -1721,17 +2000,36 @@ class AccentSwatchButton(tk.Canvas):
 class ScrollableSettingsPage(tk.Frame):
     """Smooth vertical scrollable container with auto-hiding Fluent scrollbar."""
 
-    def __init__(self, parent: tk.Misc, tokens: ThemeTokens, pad_x: int = 28, pad_y: int = 20) -> None:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        tokens: ThemeTokens,
+        pad_x: int = 28,
+        pad_y: int = 20,
+        anim: Optional[AnimationEngine] = None,
+        max_content_width: int = 1040,
+    ) -> None:
         super().__init__(parent, bg=tokens.bg_content)
         self._tokens = tokens
         self._pad_x = pad_x
         self._pad_y = pad_y
+        self._anim = anim
+        self._max_content_width = max_content_width
+        self._scroll_anim_key = f"scroll_{id(self)}"
+        self._scroll_target_px = 0.0
+        self._scroll_cur_px = 0.0
+        self._applied_w = 0
+        self._pending_w = 0
+        self._last_apply_ts = 0.0
+        self._resize_after_id: Optional[str] = None
+        self._last_inner_size: tuple[int, int] = (0, 0)
+        self._last_canvas_h = 0
 
         self.canvas = tk.Canvas(self, bg=tokens.bg_content, highlightthickness=0, bd=0)
         self.vsb = ttk.Scrollbar(
             self, orient=tk.VERTICAL, style="Fluent.Vertical.TScrollbar", command=self.canvas.yview
         )
-        self.canvas.configure(yscrollcommand=self._on_yscroll)
+        self.canvas.configure(yscrollcommand=self.vsb.set)
 
         self.inner = tk.Frame(self.canvas, bg=tokens.bg_content)
         self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
@@ -1740,30 +2038,114 @@ class ScrollableSettingsPage(tk.Frame):
 
         self.inner.bind("<Configure>", self._on_inner_configure)
         self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.bind("<Destroy>", self._on_destroy)
 
-    def _on_yscroll(self, first: str, last: str) -> None:
-        self.vsb.set(first, last)
+    def _on_destroy(self, e) -> None:
+        if e.widget is self and self._resize_after_id is not None:
+            try:
+                self.after_cancel(self._resize_after_id)
+            except tk.TclError:
+                pass
+            self._resize_after_id = None
+
+    def _update_scrollbar_visibility(self) -> None:
+        total_h = self._last_inner_size[1]
+        view_h = self._last_canvas_h
+        if view_h <= 1:
+            return
+        mapped = bool(self.vsb.winfo_ismapped())
+        if not mapped and total_h > view_h + 2:
+            self.vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        elif mapped and total_h <= view_h - 2:
+            self.vsb.pack_forget()
+
+    def _on_inner_configure(self, e) -> None:
+        sz = (e.width, e.height)
+        if sz == self._last_inner_size:
+            return
+        self._last_inner_size = sz
+        self.canvas.configure(scrollregion=(0, 0, e.width, e.height))
+        self._update_scrollbar_visibility()
+
+    def _apply_inner_width(self, target_w: int) -> None:
+        self._applied_w = target_w
+        self._last_apply_ts = time.perf_counter()
         try:
-            need_scroll = float(first) > 0.001 or float(last) < 0.999
-        except ValueError:
-            need_scroll = False
-        if need_scroll:
-            if not self.vsb.winfo_ismapped():
-                self.vsb.pack(side=tk.RIGHT, fill=tk.Y)
-        else:
-            if self.vsb.winfo_ismapped():
-                self.vsb.pack_forget()
+            self.canvas.itemconfigure(self._win_id, width=target_w)
+        except tk.TclError:
+            pass
 
-    def _on_inner_configure(self, _e) -> None:
-        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+    def _flush_inner_width(self) -> None:
+        self._resize_after_id = None
+        if self._pending_w > 0 and self._pending_w != self._applied_w:
+            self._apply_inner_width(self._pending_w)
 
     def _on_canvas_configure(self, e) -> None:
-        self.canvas.itemconfigure(self._win_id, width=e.width)
+        if e.height != self._last_canvas_h:
+            self._last_canvas_h = e.height
+            self._update_scrollbar_visibility()
+
+        if e.width <= 1:
+            return
+        target_w = min(e.width, self._max_content_width) if self._max_content_width > 0 else e.width
+        if target_w == self._applied_w:
+            self._pending_w = target_w
+            return
+
+        if self._applied_w == 0:
+            self._apply_inner_width(target_w)
+            return
+
+        # Leading + trailing debounce (64ms) prevents relayouting 80+ HWNDs during rapid drag
+        self._pending_w = target_w
+        if self._resize_after_id is not None:
+            try:
+                self.after_cancel(self._resize_after_id)
+            except tk.TclError:
+                pass
+        self._resize_after_id = self.after(64, self._flush_inner_width)
 
     def scroll_units(self, delta: int) -> None:
         self.canvas.yview_scroll(delta, "units")
 
+    def smooth_scroll(self, wheel_delta: int, step_px: float = 84.0) -> None:
+        """Smoothly ease vertical scrolling for Windows mouse wheel events."""
+        total_h = float(self._last_inner_size[1] or self.inner.winfo_height())
+        if total_h <= 0.0:
+            return
+        view_h = max(1.0, float(self._last_canvas_h or self.canvas.winfo_height()))
+        max_scroll = max(0.0, total_h - view_h)
+        if max_scroll <= 1.0:
+            return
+
+        if self._anim is None or not self._anim.enabled:
+            delta = -1 if wheel_delta > 0 else 1
+            self.canvas.yview_scroll(delta * 2, "units")
+            return
+
+        first_frac = self.canvas.yview()[0]
+        cur_px = first_frac * total_h
+        if self._scroll_anim_key not in self._anim._tweens:
+            self._scroll_target_px = cur_px
+            self._scroll_cur_px = cur_px
+
+        notches = wheel_delta / 120.0 if abs(wheel_delta) >= 40 else (-1.0 if wheel_delta < 0 else 1.0)
+        self._scroll_target_px = max(0.0, min(max_scroll, self._scroll_target_px - notches * step_px))
+        start_px = self._scroll_cur_px
+        target_px = self._scroll_target_px
+
+        def _step(p: float) -> None:
+            px = start_px + (target_px - start_px) * p
+            self._scroll_cur_px = px
+            self.canvas.yview_moveto(px / total_h)
+
+        self._anim.animate(self._scroll_anim_key, 160, _step, easing=ease_out_cubic)
+
     def reset_scroll(self) -> None:
+        if self._anim is not None:
+            self._anim.cancel(self._scroll_anim_key)
+        self._scroll_target_px = 0.0
+        self._scroll_cur_px = 0.0
         self.canvas.yview_moveto(0.0)
 
     def apply_theme(self, tokens: ThemeTokens) -> None:
@@ -1863,7 +2245,9 @@ class FluentNavSidebar(tk.Frame):
             cursor="hand2",
         )
         self.nav_canvas.pack(fill=tk.X, padx=8, pady=(2, 0))
-        self.nav_canvas.bind("<Configure>", lambda _e: self._redraw_nav())
+        self._nav_last_size: tuple[int, int] = (0, 0)
+        self._footer_last_size: tuple[int, int] = (0, 0)
+        self.nav_canvas.bind("<Configure>", self._on_nav_configure)
         self.nav_canvas.bind("<Motion>", self._on_nav_motion)
         self.nav_canvas.bind("<Leave>", self._on_nav_leave)
         self.nav_canvas.bind("<ButtonRelease-1>", self._on_nav_click)
@@ -1898,14 +2282,29 @@ class FluentNavSidebar(tk.Frame):
             cursor="hand2",
         )
         self.footer_canvas.pack(fill=tk.X, padx=8, pady=(0, 12))
-        self.footer_canvas.bind("<Configure>", lambda _e: self._redraw_footer())
+        self.footer_canvas.bind("<Configure>", self._on_footer_configure)
         self.footer_canvas.bind("<Enter>", lambda _e: self._set_footer_hover(True))
         self.footer_canvas.bind("<Leave>", lambda _e: self._set_footer_hover(False))
         self.footer_canvas.bind("<ButtonRelease-1>", lambda _e: self._on_select(self._footer_item[0]))
 
         self._footer_hovered = False
         self._indicator_y = self._item_y(self._active_key) or 4.0
+        self._indicator_stretch = 0.0
         self._redraw_emblem()
+
+    def _on_nav_configure(self, e) -> None:
+        sz = (e.width, e.height)
+        if sz == self._nav_last_size or e.width <= 4:
+            return
+        self._nav_last_size = sz
+        self._redraw_nav()
+
+    def _on_footer_configure(self, e) -> None:
+        sz = (e.width, e.height)
+        if sz == self._footer_last_size or e.width <= 4:
+            return
+        self._footer_last_size = sz
+        self._redraw_footer()
 
     def _theme_toggle_label(self) -> str:
         return "Chuyển sang Sáng" if self._tokens.is_dark else "Chuyển sang Tối"
@@ -1959,18 +2358,53 @@ class FluentNavSidebar(tk.Frame):
         target_y = self._item_y(key)
         if target_y is not None:
             start_y = self._indicator_y
-            if animate and self._anim.enabled and abs(target_y - start_y) > 0.5:
+            travel = abs(target_y - start_y)
+            self._redraw_nav()
+            if animate and self._anim.enabled and travel > 0.5:
+                max_stretch = min(14.0, travel * 0.22)
+
                 def _step(p: float) -> None:
                     self._indicator_y = start_y + (target_y - start_y) * p
-                    self._redraw_nav()
+                    self._indicator_stretch = max_stretch * math.sin(math.pi * p)
+                    self._redraw_pill()
 
-                self._anim.animate(self._indicator_anim_key, 190, _step, easing=ease_in_out_cubic)
+                def _done() -> None:
+                    self._indicator_stretch = 0.0
+                    self._redraw_pill()
+
+                self._anim.animate(
+                    self._indicator_anim_key,
+                    220,
+                    _step,
+                    easing=ease_out_quart,
+                    on_complete=_done,
+                )
             else:
                 self._indicator_y = target_y
-                self._redraw_nav()
+                self._indicator_stretch = 0.0
+                self._redraw_pill()
         else:
+            self._indicator_stretch = 0.0
             self._redraw_nav()
         self._redraw_footer()
+
+    def _redraw_pill(self) -> None:
+        c = self.nav_canvas
+        c.delete("nav_pill")
+        if self._item_y(self._active_key) is not None:
+            iy_mid = self._indicator_y + self.ITEM_HEIGHT / 2.0
+            half_h = 9.0 + self._indicator_stretch * 0.5
+            draw_rounded_rect(
+                c,
+                4,
+                iy_mid - half_h,
+                7.5,
+                iy_mid + half_h,
+                r=2,
+                fill=self._tokens.accent,
+                outline="",
+                tags="nav_pill",
+            )
 
     def _redraw_emblem(self) -> None:
         self.emblem.delete("all")
@@ -2040,9 +2474,7 @@ class FluentNavSidebar(tk.Frame):
                 )
 
         # Sliding 3px accent pill indicator for main nav items
-        if self._item_y(self._active_key) is not None:
-            iy_mid = self._indicator_y + self.ITEM_HEIGHT / 2.0
-            draw_rounded_rect(c, 4, iy_mid - 9, 7.5, iy_mid + 9, r=2, fill=t.accent, outline="")
+        self._redraw_pill()
 
     def _redraw_footer(self) -> None:
         c = self.footer_canvas

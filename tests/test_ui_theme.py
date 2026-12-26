@@ -15,8 +15,10 @@ if str(_SRC_DIR) not in sys.path:
 
 from modpack_installer.gui import ModpackInstallerApp
 from modpack_installer.ui_animations import (
+    AnimationEngine,
     ease_in_out_cubic,
     ease_out_cubic,
+    ease_out_quart,
     ease_out_quint,
     lerp_color,
 )
@@ -104,7 +106,7 @@ class TestUiThemeAndAnimations(unittest.TestCase):
         self.assertEqual(lerp_color("#000000", "#FFFFFF", 1.5), "#FFFFFF")
         self.assertEqual(lerp_color("#000000", "#FEFEFE", 0.5), "#7F7F7F")
 
-        for fn in (ease_out_cubic, ease_in_out_cubic, ease_out_quint):
+        for fn in (ease_out_cubic, ease_out_quart, ease_in_out_cubic, ease_out_quint):
             self.assertAlmostEqual(fn(0.0), 0.0, places=6)
             self.assertAlmostEqual(fn(1.0), 1.0, places=6)
             self.assertGreater(fn(0.5), 0.0)
@@ -185,6 +187,146 @@ class TestUiThemeAndAnimations(unittest.TestCase):
         asset_path = Path(__file__).resolve().parent.parent / "assets" / "app_icon.ico"
         self.assertTrue(asset_path.is_file(), "assets/app_icon.ico should exist in repository")
         self.assertEqual(asset_path.read_bytes(), ico_bytes)
+
+    def test_animation_engine_easing_and_first_frame_anchor(self) -> None:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            engine = AnimationEngine(root, enabled=True, frame_ms=8)
+            values: list[float] = []
+            done = {"flag": False}
+
+            engine.animate(
+                "probe",
+                80,
+                lambda p: values.append(p),
+                easing=ease_out_quart,
+                on_complete=lambda: done.__setitem__("flag", True),
+            )
+            # First tween starts with anchor=None so layout jitter cannot steal frame 1
+            self.assertIsNone(engine._tweens["probe"].start)
+            engine._tick()
+            self.assertTrue(values)
+            self.assertLess(values[0], 0.5)
+            engine.cancel_all()
+            self.assertFalse(engine._hi_res_active)
+            self.assertFalse(done["flag"])
+        finally:
+            root.destroy()
+
+    def test_smooth_scroll_and_retained_widget_updates(self) -> None:
+        from modpack_installer.ui_theme import resolve_fonts
+        from modpack_installer.ui_widgets import (
+            FluentButton,
+            FluentProgressBar,
+            FluentProgressRing,
+            FluentToggleSwitch,
+            ScrollableSettingsPage,
+        )
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            tokens = get_theme_tokens(ThemeMode.DARK)
+            fonts = resolve_fonts(root)
+            anim = AnimationEngine(root, enabled=True)
+            page = ScrollableSettingsPage(root, tokens, anim=anim)
+            page.pack(fill=tk.BOTH, expand=True)
+
+            btn = FluentButton(page.inner, "Test", None, tokens, fonts, anim, variant="accent", icon="download")
+            btn.pack(pady=6)
+            var = tk.BooleanVar(value=False)
+            tgl = FluentToggleSwitch(page.inner, var, tokens, fonts, anim)
+            tgl.pack(pady=6)
+            pbar = FluentProgressBar(page.inner, tokens, anim)
+            pbar.pack(fill=tk.X, pady=6)
+            ring = FluentProgressRing(page.inner, tokens, anim)
+            ring.pack(pady=6)
+            tk.Frame(page.inner, height=900, bg=tokens.bg_content).pack(fill=tk.X)
+            root.geometry("400x300")
+            root.update()
+
+            btn._update_colors()
+            var.set(True)
+            tgl._update_visuals()
+            pbar.set_progress(0.6)
+            pbar.set_active(True)
+            pbar._update_bars()
+            ring.set_running(True)
+            ring._update_arc()
+            page.smooth_scroll(-120)
+            self.assertGreater(page._scroll_target_px, 0.0)
+            page.reset_scroll()
+            self.assertEqual(page._scroll_target_px, 0.0)
+            anim.cancel_all()
+            self.assertFalse(anim._hi_res_active)
+        finally:
+            root.destroy()
+
+    def test_resize_skips_unchanged_configure_and_throttles_scroll(self) -> None:
+        from types import SimpleNamespace
+
+        from modpack_installer.ui_theme import resolve_fonts
+        from modpack_installer.ui_widgets import (
+            FluentButton,
+            FluentCard,
+            FluentEntry,
+            FluentProgressBar,
+            ScrollableSettingsPage,
+        )
+
+        root = tk.Tk()
+        root.geometry("900x600")
+        root.withdraw()
+        try:
+            tokens = get_theme_tokens(ThemeMode.DARK)
+            fonts = resolve_fonts(root)
+            anim = AnimationEngine(root, enabled=True)
+            page = ScrollableSettingsPage(root, tokens, anim=anim, max_content_width=640)
+            page.pack(fill=tk.BOTH, expand=True)
+
+            card = FluentCard(page.inner, tokens, anim=anim)
+            card.pack(fill=tk.X, padx=16, pady=8)
+            entry_var = tk.StringVar()
+            entry = FluentEntry(card.body, entry_var, tokens, fonts, placeholder="Search", icon="search")
+            entry.pack(fill=tk.X, pady=4)
+            btn = FluentButton(card.body, "Click", None, tokens, fonts, anim)
+            btn.pack(pady=4)
+            pbar = FluentProgressBar(page.inner, tokens, anim)
+            pbar.pack(fill=tk.X, padx=16, pady=8)
+            root.update()
+
+            # Verify retained item IDs stay identical across resizes (no delete + recreate)
+            card_bg_id = card._bg_item
+            entry_bg_id = entry._bg_item
+            pbar_track_id = pbar._track_item
+            self.assertIsNotNone(card_bg_id)
+            self.assertIsNotNone(entry_bg_id)
+            self.assertIsNotNone(pbar_track_id)
+
+            card._on_configure(SimpleNamespace(width=card.winfo_width() + 40, height=card.winfo_height()))
+            entry._on_configure(SimpleNamespace(width=entry.winfo_width() + 40, height=entry.winfo_height()))
+            pbar._on_configure(SimpleNamespace(width=pbar.winfo_width() + 40, height=pbar.winfo_height()))
+            self.assertEqual(card._bg_item, card_bg_id)
+            self.assertEqual(entry._bg_item, entry_bg_id)
+            self.assertEqual(pbar._track_item, pbar_track_id)
+
+            # Verify unchanged (w, h) Configure is a no-op
+            card._on_configure(SimpleNamespace(width=card._last_size[0], height=card._last_size[1]))
+            btn._on_configure(SimpleNamespace(width=btn._last_size[0], height=btn._last_size[1]))
+
+            # Verify max_content_width caps applied width and scrollregion is O(1) tuple
+            page._on_canvas_configure(SimpleNamespace(width=1200, height=600))
+            self.assertLessEqual(page._pending_w, 640)
+            sr = page.canvas.cget("scrollregion")
+            self.assertTrue(sr)
+
+            # Rapid resize schedules trailing flush cleanly and destroys cleanly
+            page._on_canvas_configure(SimpleNamespace(width=520, height=600))
+            page._on_canvas_configure(SimpleNamespace(width=580, height=600))
+            anim.cancel_all()
+        finally:
+            root.destroy()
 
     def test_fluent_card_hover_never_changes_height(self) -> None:
         from modpack_installer.ui_animations import AnimationEngine

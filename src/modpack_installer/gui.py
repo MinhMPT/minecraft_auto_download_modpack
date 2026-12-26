@@ -25,7 +25,7 @@ from .loader import (
 )
 from .models import DownloadSummary, InstallOptions, ModpackFile, ModpackInfo, PackFormat
 from .parser import parse_modpack
-from .ui_animations import AnimationEngine, ease_out_cubic, lerp_color
+from .ui_animations import AnimationEngine, ease_out_cubic, ease_out_quart
 from .ui_logo import apply_window_icon
 from .ui_theme import (
     AccentPreset,
@@ -295,7 +295,7 @@ class ModpackInstallerApp:
         self.search_var.trace_add("write", lambda *_: self._refresh_tree())
 
     def _build_overview_page(self) -> None:
-        page = ScrollableSettingsPage(self.content_stage, self.tokens)
+        page = ScrollableSettingsPage(self.content_stage, self.tokens, anim=self.anim)
         self._scroll_pages.append(page)
         self._pages["overview"] = page
 
@@ -780,7 +780,7 @@ class ModpackInstallerApp:
         self._update_empty_state()
 
     def _build_options_page(self) -> None:
-        page = ScrollableSettingsPage(self.content_stage, self.tokens)
+        page = ScrollableSettingsPage(self.content_stage, self.tokens, anim=self.anim)
         self._scroll_pages.append(page)
         self._pages["options"] = page
 
@@ -904,7 +904,7 @@ class ModpackInstallerApp:
         ).pack(fill=tk.X)
 
     def _build_loader_page(self) -> None:
-        page = ScrollableSettingsPage(self.content_stage, self.tokens)
+        page = ScrollableSettingsPage(self.content_stage, self.tokens, anim=self.anim)
         self._scroll_pages.append(page)
         self._pages["loader"] = page
 
@@ -1152,7 +1152,7 @@ class ModpackInstallerApp:
         self.log_sb.pack(side=tk.RIGHT, fill=tk.Y)
 
     def _build_appearance_page(self) -> None:
-        page = ScrollableSettingsPage(self.content_stage, self.tokens)
+        page = ScrollableSettingsPage(self.content_stage, self.tokens, anim=self.anim)
         self._scroll_pages.append(page)
         self._pages["appearance"] = page
 
@@ -1391,16 +1391,26 @@ class ModpackInstallerApp:
             new_page.reset_scroll()
 
         if self.anim.enabled:
-            new_page.place(relx=0.0, rely=0.0, y=18, relwidth=1.0, relheight=1.0)
+            start_y = 22.0
+            last_y = [int(start_y)]
+            new_page.place(relx=0.0, rely=0.0, y=int(start_y), relwidth=1.0, relheight=1.0)
             new_page.lift()
             if hasattr(self, "toast") and self.toast._visible:
                 tk.Widget.lift(self.toast)
 
             def _slide(p: float) -> None:
-                y_off = int(round(18.0 * (1.0 - p)))
-                new_page.place_configure(y=y_off)
+                y_off = int(round(start_y * (1.0 - p)))
+                if y_off != last_y[0]:
+                    last_y[0] = y_off
+                    new_page.place_configure(y=y_off)
 
-            self.anim.animate("page_transition", 170, _slide, easing=ease_out_cubic)
+            self.anim.animate(
+                "page_transition",
+                220,
+                _slide,
+                easing=ease_out_quart,
+                on_complete=lambda: new_page.place_configure(y=0),
+            )
         else:
             new_page.place(relx=0.0, rely=0.0, y=0, relwidth=1.0, relheight=1.0)
             if hasattr(self, "toast") and self.toast._visible:
@@ -1433,8 +1443,8 @@ class ModpackInstallerApp:
         )
 
     def _apply_theme(self, animated: bool = False) -> None:
-        old_shell = self.tokens.bg_shell
-        old_content = self.tokens.bg_content
+        del animated
+        self.anim.cancel("theme_fade")
         self.tokens = get_theme_tokens(self.prefs.theme_mode, self.prefs.accent)
         t = self.tokens
         f = self.fonts
@@ -1543,17 +1553,6 @@ class ModpackInstallerApp:
         self.log_text.tag_configure("warning", foreground=t.warning_fg)
         self.log_text.tag_configure("error", foreground=t.danger_fg)
 
-        # Smooth cross-fade on top-level shell & stage when toggling Light/Dark
-        if animated and self.anim.enabled and old_content != t.bg_content:
-            def _fade(p: float) -> None:
-                c_sh = lerp_color(old_shell, t.bg_shell, p)
-                c_ct = lerp_color(old_content, t.bg_content, p)
-                self.root.configure(bg=c_sh)
-                self.shell.configure(bg=c_sh)
-                self.content_stage.configure(bg=c_ct)
-
-            self.anim.animate("theme_fade", 160, _fade, easing=ease_out_cubic)
-
     def _bind_shortcuts(self) -> None:
         self.root.bind("<Control-o>", lambda _e: self._browse_pack())
         self.root.bind("<Control-O>", lambda _e: self._browse_pack())
@@ -1578,8 +1577,7 @@ class ModpackInstallerApp:
             return
         cur = self._pages.get(self._current_page)
         if isinstance(cur, ScrollableSettingsPage):
-            delta = -1 if event.delta > 0 else 1
-            cur.scroll_units(delta * 2)
+            cur.smooth_scroll(event.delta)
 
     # ------------------------------------------------------------------
     # Actions & Business Logic (full parity with original GUI)
