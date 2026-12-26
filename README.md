@@ -110,7 +110,7 @@ python main.py --pack "C:\Users\minht\Downloads\RLCraft Dregora v1.1.2b.zip"
 ### Option 3: Build Standalone `.exe` Locally
 ```bash
 pip install pyinstaller
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name MinecraftModpackInstaller --paths src --distpath build --workpath build\work --specpath build main.py
+python -m PyInstaller --noconfirm --clean --onefile --windowed --name MinecraftModpackInstaller --icon assets\app_icon.ico --paths src --distpath build --workpath build\work --specpath build main.py
 ```
 The compiled executable will be generated at `build\MinecraftModpackInstaller.exe`.
 
